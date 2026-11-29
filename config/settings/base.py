@@ -127,6 +127,7 @@ INSTALLED_APPS = [
     "api.students",
     "api.users",
     "api.clearance",
+    "api.integrations",
     "api.notifications",
     "api.system_settings.apps.SystemSettingsConfig",
     "api.audits",
