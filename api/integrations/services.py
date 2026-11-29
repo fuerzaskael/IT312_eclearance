@@ -1,7 +1,11 @@
 import csv
+import hashlib
+import hmac
+import json
+import re
 import shutil
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -13,7 +17,23 @@ from django.utils import timezone
 from api.clearance.models import StudentClearance, StudentClearanceItem
 from api.students.models import Student
 
-# Fallback PH holidays if offline during local demo
+# R11: Strict Allow-List Patterns & Allowed Values
+STUDENT_ID_PATTERN = re.compile(r"^[0-9]{4}-?[0-9]{5}$")
+DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ALLOWED_COUNTRY_CODES = {"PH", "US"}
+ALLOWED_STATUS_VALUES = {"hold", "has_issue", "issue", "unpaid", "cleared"}
+ALLOWED_REQUIREMENTS = {
+    "library",
+    "cashier",
+    "registrar",
+    "dean",
+    "adviser",
+    "program chair",
+    "governor",
+    "osa",
+    "student affairs",
+}
+
 PH_FALLBACK_HOLIDAYS_2026 = {
     "2026-01-01": "New Year's Day",
     "2026-04-02": "Maundy Thursday",
@@ -28,11 +48,40 @@ PH_FALLBACK_HOLIDAYS_2026 = {
 }
 
 
+# R11: Allow-List Validation Helpers
+def validate_student_id(raw_id: str) -> str:
+    if not isinstance(raw_id, str) or not STUDENT_ID_PATTERN.fullmatch(raw_id.strip()):
+        raise ValueError("Invalid student_id format. Expected 9 digits (e.g., 202400633 or 2024-00633).")
+    return raw_id.replace("-", "").strip()
+
+
+# R16: Student ID Masking Helper
+def mask_student_id(student_id: str) -> str:
+    clean = student_id.replace("-", "").strip()
+    if len(clean) >= 6:
+        return f"{clean[:4]}****{clean[-2:]}"
+    return "****"
+
+
+# R14 & R15: HMAC-SHA256 Signing & Verification
+def compute_hmac_sha256(payload_bytes: bytes) -> str:
+    secret = settings.SECRET_KEY.encode("utf-8")
+    return hmac.new(secret, payload_bytes, hashlib.sha256).hexdigest()
+
+
+def verify_hmac_sha256(payload_bytes: bytes, signature: str) -> bool:
+    expected = compute_hmac_sha256(payload_bytes)
+    return hmac.compare_digest(expected, (signature or "").strip().lower())
+
+
 def calculate_clearance_deadline(start_date_str: str, business_days: int = 5, country_code: str = "PH") -> dict:
-    """
-    Fetches public holidays from Nager.Date API and computes the clearance
-    deadline skipping weekends and official holidays.
-    """
+    if not DATE_PATTERN.fullmatch(start_date_str or ""):
+        raise ValueError("start_date must strictly match YYYY-MM-DD.")
+    if country_code not in ALLOWED_COUNTRY_CODES:
+        raise ValueError(f"Unsupported country_code. Allowed: {sorted(ALLOWED_COUNTRY_CODES)}")
+    if not (1 <= business_days <= 60):
+        raise ValueError("business_days must be between 1 and 60.")
+
     start_dt = datetime.strptime(start_date_str, "%Y-%m-%d").date()
     holidays_map = {}
     source = "nager.date"
@@ -74,13 +123,13 @@ def calculate_clearance_deadline(start_date_str: str, business_days: int = 5, co
 
 
 def fetch_mock_registrar_record(student_id: str) -> dict | None:
-    """Simulates an external Registrar SIS API response for a given student ID."""
-    clean_id = student_id.replace("-", "").strip()
-    student = Student.objects.filter(s_studentID__in=[student_id, clean_id]).select_related("program").first()
+    clean_id = validate_student_id(student_id)
+    student = Student.objects.filter(s_studentID=clean_id).select_related("program").first()
     if not student:
         return None
     return {
         "student_id": student.s_studentID,
+        "masked_student_id": mask_student_id(student.s_studentID),
         "full_name": f"{student.s_fname} {student.s_lname}",
         "program_code": getattr(student.program, "code", "BSIT"),
         "year_level": student.s_lvl,
@@ -93,14 +142,10 @@ def fetch_mock_registrar_record(student_id: str) -> dict | None:
 
 @transaction.atomic
 def sync_student_with_registrar(student_id: str, registrar_base_url: str | None = None) -> dict:
-    """
-    Queries the Registrar API (external or local mock endpoint) and updates
-    Student.s_status and active StudentClearance.is_enrolled idempotently.
-    """
-    clean_id = student_id.replace("-", "").strip()
-    student = Student.objects.filter(s_studentID__in=[student_id, clean_id]).first()
+    clean_id = validate_student_id(student_id)
+    student = Student.objects.filter(s_studentID=clean_id).first()
     if not student:
-        raise ValueError(f"Student '{student_id}' not found in E-Clearance database.")
+        raise LookupError(f"Student '{clean_id}' not found in E-Clearance database.")
 
     if registrar_base_url:
         resp = requests.get(f"{registrar_base_url.rstrip('/')}/{student.s_studentID}/", timeout=5)
@@ -126,6 +171,7 @@ def sync_student_with_registrar(student_id: str, registrar_base_url: str | None 
 
     return {
         "student_id": student.s_studentID,
+        "masked_student_id": mask_student_id(student.s_studentID),
         "student_name": str(student),
         "registrar_status": reg_status.upper(),
         "is_enrolled": is_enrolled,
@@ -134,8 +180,94 @@ def sync_student_with_registrar(student_id: str, registrar_base_url: str | None 
     }
 
 
+# R2: Daily "Students on HOLD" Summary per Office
+def get_daily_hold_summary_per_office() -> dict:
+    today = timezone.localdate()
+    hold_items = (
+        StudentClearanceItem.objects.filter(status=StudentClearanceItem.ItemStatus.HAS_ISSUE)
+        .select_related("requirement", "student_clearance__student")
+    )
+
+    office_groups = {}
+    for item in hold_items:
+        office = item.requirement.name
+        entry = office_groups.setdefault(
+            office,
+            {"office": office, "students_on_hold": 0, "total_amount_due": Decimal("0.00"), "records": []},
+        )
+        entry["students_on_hold"] += 1
+        entry["total_amount_due"] += item.amount_due or Decimal("0.00")
+        entry["records"].append(
+            {
+                "masked_student_id": mask_student_id(item.student_clearance.student.s_studentID),
+                "amount_due": str(item.amount_due or Decimal("0.00")),
+                "remarks": item.remarks,
+            }
+        )
+
+    for entry in office_groups.values():
+        entry["total_amount_due"] = str(entry["total_amount_due"])
+
+    return {
+        "report_date": today.isoformat(),
+        "total_offices_with_holds": len(office_groups),
+        "total_students_on_hold": hold_items.count(),
+        "offices": list(office_groups.values()),
+    }
+
+
+# R15: Signed QR / Short-Code Clearance Slip
+def generate_signed_clearance_slip(student_id: str) -> dict:
+    clean_id = validate_student_id(student_id)
+    clearance = (
+        StudentClearance.objects.filter(student__s_studentID=clean_id)
+        .select_related("student", "clearance_type")
+        .first()
+    )
+    if not clearance:
+        raise LookupError(f"No clearance record found for student '{clean_id}'.")
+
+    short_code = f"CLR-{clean_id[-4:]}-{str(clearance.verification_token)[:6].upper()}"
+    canonical = f"{short_code}|{clean_id}|{clearance.status}|{clearance.verification_token}".encode("utf-8")
+    signature = compute_hmac_sha256(canonical)[:24]
+
+    return {
+        "short_code": short_code,
+        "masked_student_id": mask_student_id(clean_id),
+        "student_name": f"{clearance.student.s_fname} {clearance.student.s_lname}",
+        "clearance_type": clearance.clearance_type.name,
+        "status": clearance.status,
+        "verification_token": str(clearance.verification_token),
+        "hmac_signature": signature,
+        "qr_payload": f"ECLEARANCE|{short_code}|{signature}",
+    }
+
+
+def verify_signed_clearance_slip(short_code: str, signature: str) -> dict:
+    parts = (short_code or "").split("-")
+    if len(parts) != 3 or parts[0] != "CLR":
+        raise ValueError("Invalid short_code format.")
+    token_prefix = parts[2].lower()
+    clearance = StudentClearance.objects.filter(verification_token__istartswith=token_prefix).select_related("student").first()
+    if not clearance:
+        raise LookupError("Clearance slip not found.")
+
+    clean_id = clearance.student.s_studentID
+    canonical = f"{short_code}|{clean_id}|{clearance.status}|{clearance.verification_token}".encode("utf-8")
+    expected_sig = compute_hmac_sha256(canonical)[:24]
+    is_valid = hmac.compare_digest(expected_sig, (signature or "").strip().lower())
+    if not is_valid:
+        raise PermissionError("Invalid or tampered clearance slip signature.")
+
+    return {
+        "valid": True,
+        "short_code": short_code,
+        "masked_student_id": mask_student_id(clean_id),
+        "status": clearance.status,
+    }
+
+
 def _parse_rows_from_file(file_path: Path) -> list[dict]:
-    """Parses CSV or XML clearance hold files into normalized dicts."""
     suffix = file_path.suffix.lower()
     records = []
 
@@ -160,12 +292,34 @@ def _parse_rows_from_file(file_path: Path) -> list[dict]:
     return records
 
 
+def _verify_manifest_and_replay(file_path: Path, archive_dir: Path) -> None:
+    """
+    R14: Enforces HMAC-SHA256 manifest verification (if .sig sidecar exists)
+    and rejects replayed files whose SHA-256 digest was already archived.
+    """
+    raw_bytes = file_path.read_bytes()
+    file_digest = hashlib.sha256(raw_bytes).hexdigest()
+    replay_ledger = archive_dir / ".ingested_hashes.json"
+
+    ingested_hashes = set()
+    if replay_ledger.exists():
+        ingested_hashes = set(json.loads(replay_ledger.read_text(encoding="utf-8")))
+
+    if file_digest in ingested_hashes:
+        raise PermissionError(f"Replay detected: file '{file_path.name}' (SHA-256 {file_digest[:12]}...) was already processed.")
+
+    sig_file = file_path.with_suffix(file_path.suffix + ".sig")
+    if sig_file.exists():
+        provided_sig = sig_file.read_text(encoding="utf-8").strip()
+        if not verify_hmac_sha256(raw_bytes, provided_sig):
+            raise PermissionError(f"HMAC signature mismatch: '{file_path.name}' failed tamper check.")
+
+    ingested_hashes.add(file_digest)
+    replay_ledger.write_text(json.dumps(sorted(ingested_hashes), indent=2), encoding="utf-8")
+
+
 @transaction.atomic
 def ingest_drop_folder(base_dir: Path | None = None) -> dict:
-    """
-    Scans drop_folder/incoming for CSV/XML files, updates matching
-    StudentClearanceItem records, and archives processed files.
-    """
     root = base_dir or (Path(settings.BASE_DIR) / "drop_folder")
     incoming = root / "incoming"
     archive = root / "archive"
@@ -180,15 +334,21 @@ def ingest_drop_folder(base_dir: Path | None = None) -> dict:
             continue
 
         try:
+            _verify_manifest_and_replay(file_path, archive)
             rows = _parse_rows_from_file(file_path)
             updated_in_file = 0
 
             for row in rows:
-                sid = row.get("student_id", "").replace("-", "")
-                req_name = row.get("requirement", "")
-                raw_status = row.get("status", "").lower()
-                remarks = row.get("remarks", "")
+                sid = validate_student_id(row.get("student_id", ""))
+                req_name = row.get("requirement", "").strip()
+                if req_name.lower() not in ALLOWED_REQUIREMENTS:
+                    raise ValueError(f"Requirement '{req_name}' not in allow-list.")
 
+                raw_status = row.get("status", "").lower()
+                if raw_status not in ALLOWED_STATUS_VALUES:
+                    raise ValueError(f"Status '{raw_status}' not in allow-list.")
+
+                remarks = row.get("remarks", "")
                 target_status = (
                     StudentClearanceItem.ItemStatus.HAS_ISSUE
                     if raw_status in {"hold", "has_issue", "issue", "unpaid"}
@@ -198,7 +358,7 @@ def ingest_drop_folder(base_dir: Path | None = None) -> dict:
                 try:
                     amount = Decimal(row.get("amount_due") or "0")
                 except InvalidOperation:
-                    amount = Decimal("0.00")
+                    raise ValueError(f"Invalid amount_due: {row.get('amount_due')}")
 
                 qs = StudentClearanceItem.objects.filter(
                     student_clearance__student__s_studentID=sid,
@@ -214,13 +374,20 @@ def ingest_drop_folder(base_dir: Path | None = None) -> dict:
 
             stamp = timezone.now().strftime("%Y%m%d_%H%M%S")
             shutil.move(str(file_path), str(archive / f"{stamp}_{file_path.name}"))
+            sig_file = file_path.with_suffix(file_path.suffix + ".sig")
+            if sig_file.exists():
+                shutil.move(str(sig_file), str(archive / f"{stamp}_{sig_file.name}"))
+
             summary["files_processed"] += 1
             summary["items_updated"] += updated_in_file
             summary["details"].append({"file": file_path.name, "status": "archived", "items_updated": updated_in_file})
         except Exception as exc:
             stamp = timezone.now().strftime("%Y%m%d_%H%M%S")
             shutil.move(str(file_path), str(failed / f"{stamp}_{file_path.name}"))
+            sig_file = file_path.with_suffix(file_path.suffix + ".sig")
+            if sig_file.exists():
+                shutil.move(str(sig_file), str(failed / f"{stamp}_{sig_file.name}"))
             summary["files_failed"] += 1
-            summary["details"].append({"file": file_path.name, "status": "failed", "error": str(exc)})
+            summary["details"].append({"file": file_path.name, "status": "rejected", "error": str(exc)})
 
     return summary
