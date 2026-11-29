@@ -119,3 +119,5 @@ passenger_wsgi.py
 tmp/*
 
 in_consideration
+
+drop_folder/

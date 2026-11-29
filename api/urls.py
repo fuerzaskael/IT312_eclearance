@@ -98,5 +98,6 @@ urlpatterns = [
         AuditLogReportExcelView.as_view(),
         name="audit-logs-report-excel",
     ),
+    path("integrations/", include("api.integrations.urls")),
     path("", include(router.urls)),
 ]
