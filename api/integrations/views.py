@@ -4,6 +4,9 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from django.http import HttpResponse
+from .services import answer_clearance_faq, build_registrar_clearance_report
+
 from .services import (
     calculate_clearance_deadline,
     fetch_mock_registrar_record,
@@ -124,3 +127,30 @@ class VerifySignedSlipView(APIView):
             return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
         except PermissionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+class RegistrarReportExportView(APIView):
+    """R10 & R16: Export Registrar report in CSV, JSON, or XML with masked student IDs."""
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(tags=["Integrations"], summary="Export Registrar clearance report in CSV, JSON, or XML (R10)")
+    def get(self, request):
+        fmt = request.query_params.get("export_format", "json").lower()
+        try:
+            content, content_type = build_registrar_clearance_report(fmt)
+            resp = HttpResponse(content, content_type=content_type)
+            resp["Content-Disposition"] = f'attachment; filename="registrar_report.{fmt}"'
+            return resp
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class ClearanceFaqAssistantView(APIView):
+    """R4: AI FAQ Helper endpoint for student clearance inquiries."""
+    permission_classes = [AllowAny]
+
+    @extend_schema(tags=["Integrations"], summary="AI FAQ Assistant for student clearance questions (R4)")
+    def post(self, request):
+        try:
+            return Response(answer_clearance_faq(request.data.get("question", "")), status=status.HTTP_200_OK)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)

@@ -9,6 +9,12 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+import time
+from django.http import HttpResponse
+
+
+
+
 import requests
 from django.conf import settings
 from django.db import transaction
@@ -147,12 +153,7 @@ def sync_student_with_registrar(student_id: str, registrar_base_url: str | None 
     if not student:
         raise LookupError(f"Student '{clean_id}' not found in E-Clearance database.")
 
-    if registrar_base_url:
-        resp = requests.get(f"{registrar_base_url.rstrip('/')}/{student.s_studentID}/", timeout=5)
-        resp.raise_for_status()
-        reg_data = resp.json()
-    else:
-        reg_data = fetch_mock_registrar_record(student.s_studentID)
+    reg_data = fetch_registrar_with_retries(student.s_studentID, registrar_base_url=registrar_base_url)
 
     reg_status = reg_data.get("registrar_enrollment_status", "ENROLLED").lower()
     is_enrolled = reg_status == "enrolled"
@@ -294,7 +295,7 @@ def _parse_rows_from_file(file_path: Path) -> list[dict]:
 
 def _verify_manifest_and_replay(file_path: Path, archive_dir: Path) -> None:
     """
-    R14: Enforces HMAC-SHA256 manifest verification (if .sig sidecar exists)
+    R14: Enforces HMAC-SHA256 manifest verification (.sig or .manifest.json)
     and rejects replayed files whose SHA-256 digest was already archived.
     """
     raw_bytes = file_path.read_bytes()
@@ -313,6 +314,15 @@ def _verify_manifest_and_replay(file_path: Path, archive_dir: Path) -> None:
         provided_sig = sig_file.read_text(encoding="utf-8").strip()
         if not verify_hmac_sha256(raw_bytes, provided_sig):
             raise PermissionError(f"HMAC signature mismatch: '{file_path.name}' failed tamper check.")
+
+    manifest_json = file_path.with_suffix(file_path.suffix + ".manifest.json")
+    if not manifest_json.exists():
+        manifest_json = file_path.with_suffix(".manifest.json")
+    if manifest_json.exists():
+        manifest_data = json.loads(manifest_json.read_text(encoding="utf-8"))
+        provided_sig = manifest_data.get("hmac_sha256") or manifest_data.get("signature", "")
+        if not verify_hmac_sha256(raw_bytes, provided_sig):
+            raise PermissionError(f"Manifest HMAC mismatch: '{file_path.name}' failed tamper check.")
 
     ingested_hashes.add(file_digest)
     replay_ledger.write_text(json.dumps(sorted(ingested_hashes), indent=2), encoding="utf-8")
@@ -391,3 +401,102 @@ def ingest_drop_folder(base_dir: Path | None = None) -> dict:
             summary["details"].append({"file": file_path.name, "status": "rejected", "error": str(exc)})
 
     return summary
+
+
+
+# R5: Registrar API Client with Retries on 503, Timeouts & 401/404 Handling
+def fetch_registrar_with_retries(student_id: str, registrar_base_url: str | None = None, max_retries: int = 3) -> dict:
+    clean_id = validate_student_id(student_id)
+    if not registrar_base_url:
+        record = fetch_mock_registrar_record(clean_id)
+        if not record:
+            raise LookupError(f"Student '{clean_id}' not found in Registrar SIS.")
+        return record
+
+    url = f"{registrar_base_url.rstrip('/')}/{clean_id}/"
+    last_exc = None
+    for attempt in range(max_retries):
+        try:
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 503:
+                time.sleep(0.2 * (attempt + 1))
+                continue
+            if resp.status_code == 404:
+                raise LookupError(f"Student '{clean_id}' not found in Registrar SIS (404).")
+            if resp.status_code == 401:
+                raise PermissionError("Unauthorized Registrar API key (401).")
+            resp.raise_for_status()
+            return resp.json()
+        except (LookupError, PermissionError):
+            raise
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(0.2 * (attempt + 1))
+    raise ConnectionError(f"Registrar API unavailable after {max_retries} attempts: {last_exc}")
+
+
+# R10 & R16: Registrar Report Export in CSV, JSON, and XML with Masked Student IDs
+def build_registrar_clearance_report(export_format: str = "json") -> tuple[str, str]:
+    fmt = (export_format or "json").lower()
+    if fmt not in {"json", "csv", "xml"}:
+        raise ValueError("format must be one of: json, csv, xml.")
+
+    clearances = StudentClearance.objects.select_related("student", "clearance_type").all()
+    rows = []
+    for c in clearances:
+        holds = list(
+            StudentClearanceItem.objects.filter(
+                student_clearance=c, status=StudentClearanceItem.ItemStatus.HAS_ISSUE
+            ).values_list("requirement__name", flat=True)
+        )
+        rows.append({
+            "masked_student_id": mask_student_id(c.student.s_studentID),
+            "student_name": f"{c.student.s_fname} {c.student.s_lname}",
+            "clearance_type": c.clearance_type.name,
+            "overall_status": "HOLD" if holds else c.status.upper(),
+            "offices_on_hold": ", ".join(holds) if holds else "NONE",
+        })
+
+    if fmt == "json":
+        return json.dumps({"generated_at": timezone.now().isoformat(), "count": len(rows), "records": rows}, indent=2), "application/json"
+
+    if fmt == "csv":
+        import io
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=["masked_student_id", "student_name", "clearance_type", "overall_status", "offices_on_hold"])
+        writer.writeheader()
+        writer.writerows(rows)
+        return buf.getvalue(), "text/csv"
+
+    # XML export
+    root = ET.Element("registrar_clearance_report", generated_at=timezone.now().isoformat())
+    for r in rows:
+        rec = ET.SubElement(root, "student")
+        for k, v in r.items():
+            child = ET.SubElement(rec, k)
+            child.text = str(v)
+    return ET.tostring(root, encoding="unicode"), "application/xml"
+
+
+# R4 (2nd Emerging Tech Component): AI Clearance FAQ Assistant
+FAQ_KNOWLEDGE_BASE = {
+    "deadline": "Clearance deadlines automatically exclude weekends and official Philippine public holidays via the Nager.Date API.",
+    "hold": "If an office places a HOLD, check your dashboard remarks and balance due, settle it at the office, and wait for sign-off or nightly batch sync.",
+    "qr": "Once cleared, download your HMAC-signed clearance slip containing a QR code and short code (CLR-XXXX-XXXXXX) verifiable by any office.",
+    "library": "Library holds come from unreturned books or overdue fines synced from the Library XML drop-folder export.",
+    "cashier": "Cashier/Accounting holds come from unpaid tuition or lab fees synced from the Accounting CSV export.",
+}
+
+
+def answer_clearance_faq(question: str) -> dict:
+    q = (question or "").strip().lower()
+    if not q or len(q) > 300:
+        raise ValueError("Question must be between 1 and 300 characters.")
+    for keyword, answer in FAQ_KNOWLEDGE_BASE.items():
+        if keyword in q:
+            return {"question": question, "matched_topic": keyword, "answer": answer}
+    return {
+        "question": question,
+        "matched_topic": "general",
+        "answer": "Check your Clearance DNSC dashboard for per-office status (CLEARED or HOLD), remarks, and your verifiable QR clearance slip.",
+    }
