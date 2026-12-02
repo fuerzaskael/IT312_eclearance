@@ -1,13 +1,14 @@
-from drf_spectacular.utils import extend_schema, inline_serializer
+from django.http import HttpResponse
+from django.utils import timezone
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
 from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from django.http import HttpResponse
-from .services import answer_clearance_faq, build_registrar_clearance_report
-
 from .services import (
+    answer_clearance_faq,
+    build_registrar_clearance_report,
     calculate_clearance_deadline,
     fetch_mock_registrar_record,
     generate_signed_clearance_slip,
@@ -21,9 +22,35 @@ from .services import (
 class HolidayDeadlineView(APIView):
     permission_classes = [AllowAny]
 
-    @extend_schema(tags=["Integrations"], summary="Calculate business-day clearance deadline via Nager.Date")
+    @extend_schema(
+        tags=["Integrations"],
+        summary="Calculate business-day clearance deadline via Nager.Date",
+        parameters=[
+            OpenApiParameter(
+                name="start_date",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                description="YYYY-MM-DD (e.g. 2026-12-23)",
+                required=False,
+            ),
+            OpenApiParameter(
+                name="business_days",
+                type=int,
+                location=OpenApiParameter.QUERY,
+                description="Working days to add (1-60)",
+                default=5,
+            ),
+            OpenApiParameter(
+                name="country_code",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                description="ISO country code (PH or US)",
+                default="PH",
+            ),
+        ],
+    )
     def get(self, request):
-        start_date = request.query_params.get("start_date", "2026-12-23")
+        start_date = request.query_params.get("start_date", timezone.localdate().isoformat())
         country_code = request.query_params.get("country_code", "PH").upper()
         try:
             business_days = int(request.query_params.get("business_days", 5))
@@ -37,7 +64,7 @@ class MockRegistrarStudentView(APIView):
     permission_classes = [AllowAny]
 
     @extend_schema(tags=["Integrations"], summary="Simulated Registrar SIS student record")
-    def get(self, request, student_id):
+    def get(self, request, student_id: str):
         try:
             record = fetch_mock_registrar_record(student_id)
         except ValueError as exc:
@@ -84,12 +111,12 @@ class DropFolderIngestView(APIView):
 
     @extend_schema(tags=["Integrations"], summary="Trigger HMAC-verified CSV/XML drop-folder clearance ingestion")
     def post(self, request):
-        result = ingest_drop_folder()
-        return Response(result, status=status.HTTP_200_OK)
+        summary = ingest_drop_folder()
+        return Response(summary, status=status.HTTP_200_OK)
 
 
 class DailyHoldSummaryView(APIView):
-    """R2: Daily 'students on HOLD' summary grouped per office."""
+    """R2: Daily 'students on HOLD' summary per office."""
     permission_classes = [IsAuthenticated]
 
     @extend_schema(tags=["Integrations"], summary="Daily students on HOLD summary per office (R2)")
@@ -98,11 +125,11 @@ class DailyHoldSummaryView(APIView):
 
 
 class SignedClearanceSlipView(APIView):
-    """R15: Generate HMAC-signed QR/short-code clearance slip."""
+    """R15: Generate HMAC-signed QR & short-code clearance slip."""
     permission_classes = [IsAuthenticated]
 
     @extend_schema(tags=["Integrations"], summary="Generate signed QR & short-code clearance slip (R15)")
-    def get(self, request, student_id):
+    def get(self, request, student_id: str):
         try:
             return Response(generate_signed_clearance_slip(student_id), status=status.HTTP_200_OK)
         except ValueError as exc:
@@ -112,10 +139,29 @@ class SignedClearanceSlipView(APIView):
 
 
 class VerifySignedSlipView(APIView):
-    """R15: Public verification of HMAC-signed short-code clearance slip."""
+    """R15: Public endpoint for any office to verify a signed clearance slip."""
     permission_classes = [AllowAny]
 
-    @extend_schema(tags=["Integrations"], summary="Verify signed short-code clearance slip (R15)")
+    @extend_schema(
+        tags=["Integrations"],
+        summary="Verify signed short-code clearance slip (R15)",
+        parameters=[
+            OpenApiParameter(
+                name="code",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                description="Short code (e.g. CLR-0633-55B1BA)",
+                required=True,
+            ),
+            OpenApiParameter(
+                name="sig",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                description="24-char HMAC signature",
+                required=True,
+            ),
+        ],
+    )
     def get(self, request):
         code = request.query_params.get("code", "")
         sig = request.query_params.get("sig", "")
@@ -128,11 +174,24 @@ class VerifySignedSlipView(APIView):
         except PermissionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
 
+
 class RegistrarReportExportView(APIView):
     """R10 & R16: Export Registrar report in CSV, JSON, or XML with masked student IDs."""
     permission_classes = [IsAuthenticated]
 
-    @extend_schema(tags=["Integrations"], summary="Export Registrar clearance report in CSV, JSON, or XML (R10)")
+    @extend_schema(
+        tags=["Integrations"],
+        summary="Export Registrar clearance report in CSV, JSON, or XML (R10)",
+        parameters=[
+            OpenApiParameter(
+                name="export_format",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                description="json, csv, or xml",
+                default="json",
+            ),
+        ],
+    )
     def get(self, request):
         fmt = request.query_params.get("export_format", "json").lower()
         try:
@@ -148,7 +207,14 @@ class ClearanceFaqAssistantView(APIView):
     """R4: AI FAQ Helper endpoint for student clearance inquiries."""
     permission_classes = [AllowAny]
 
-    @extend_schema(tags=["Integrations"], summary="AI FAQ Assistant for student clearance questions (R4)")
+    @extend_schema(
+        tags=["Integrations"],
+        summary="AI FAQ Assistant for student clearance questions (R4)",
+        request=inline_serializer(
+            name="FaqAssistantRequest",
+            fields={"question": serializers.CharField(default="How does the clearance deadline and hold work?")},
+        ),
+    )
     def post(self, request):
         try:
             return Response(answer_clearance_faq(request.data.get("question", "")), status=status.HTTP_200_OK)
